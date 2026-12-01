@@ -3,8 +3,39 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 
-#define PORT 80
+#define PORT 8080
 #define BACKLOG 10
+#define REQUEST_BUFFER_SIZE 4096
+
+static void *serve_client(void* arg) {
+    int client_id = *(int *)arg;
+
+    char request[REQUEST_BUFFER_SIZE];
+
+    ssize_t received = recv(client_fd, request, sizeof(request), 0);
+
+    if (received > 0) {
+        printf("received %zd bytes\n", received);
+        write(STDOUT_FILENO, request, (size_t)received);
+    } else {
+        printf("err: recv\n");
+    }
+
+    //пример заголовка шаблон (возможно еще нужно время, имя сервера не обязательно)
+    const char response[] =
+    "HTTP/1.0 200 OK\r\n"
+    "Content-Type: text/plain\r\n"
+    "Content-Length: 6\r\n"
+    "Connection: close\r\n"
+    "\r\n"
+    "hello\n";
+
+    if (send(client_fd, response, sizeof(response) - 1, MSG_NOSIGNAL) < 0) {
+        printf("err: send\n");
+    }
+
+    return NULL;
+}
 
 int main() {
     int server_fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -12,7 +43,6 @@ int main() {
         printf("err: server socket\n");
         return 1;
     }
-
     struct sockaddr_in address = {0};
     address.sin_family = AF_INET;
     address.sin_port = htons(PORT);

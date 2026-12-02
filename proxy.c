@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <sys/socket.h>
@@ -14,6 +15,62 @@
 #define REQUEST_BUFFER_SIZE 4096
 #define IP_BUFFER_SIZE 16
 #define PATH_BUFFER_SIZE 1024
+
+enum cache_state {
+    LOADING,
+    READY,
+    FAILED
+};
+
+struct cache_entry {
+    char ip[IP_BUFFER_SIZE];
+    unsigned port;
+    char path[PATH_BUFFER_SIZE];
+
+    char *data;
+    size_t size;
+    enum cache_state state;
+
+    struct cache_entry *next;
+};
+
+static struct cache_entry *cache_head = NULL;
+static pthread_mutex_t cache_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+struct cache_entry *get_cache_entry(const char *ip, unsigned port, const char *path, bool *created) {
+    *created = false;
+    //чтобы 2 потока одновременно не попытались добавить запись с одинаковым url
+    pthread_mutex_lock(&cache_mutex);
+
+    struct cache_entry *current = cache_head;
+    while (current != NULL) {
+        if (strcmp(current->ip, ip) == 0 &&
+            strcmp(current->path, path) == 0 &&
+            current->port == port) {
+            pthread_mutex_unlock(&cache_mutex);
+            return current;
+        }
+        current = current->next;
+    }
+
+    struct cache_entry *entry = calloc(1, sizeof(struct cache_entry));
+    if (entry == NULL) {
+        pthread_mutex_unlock(&cache_mutex);
+        return NULL;
+    }
+
+    strcpy(entry->ip, ip);
+    strcpy(entry->path, path);
+    entry->port = port;
+    entry->state = LOADING;
+
+    entry->next = cache_head;
+    cache_head = entry;
+    *created = true;
+
+    pthread_mutex_unlock(&cache_mutex);
+    return entry;
+}
 
 static int send_all(int fd, const char *data, size_t size)
 {

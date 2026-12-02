@@ -1,3 +1,6 @@
+#include <pthread.h>
+#include <stdint.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <unistd.h>
 #include <sys/socket.h>
@@ -8,7 +11,7 @@
 #define REQUEST_BUFFER_SIZE 4096
 
 static void *serve_client(void* arg) {
-    int client_id = *(int *)arg;
+    const int client_fd = (int)(intptr_t) arg;
 
     char request[REQUEST_BUFFER_SIZE];
 
@@ -19,6 +22,8 @@ static void *serve_client(void* arg) {
         write(STDOUT_FILENO, request, (size_t)received);
     } else {
         printf("err: recv\n");
+        close(client_fd);
+        return NULL;
     }
 
     //пример заголовка шаблон (возможно еще нужно время, имя сервера не обязательно)
@@ -34,6 +39,7 @@ static void *serve_client(void* arg) {
         printf("err: send\n");
     }
 
+    close(client_fd);
     return NULL;
 }
 
@@ -60,14 +66,35 @@ int main() {
         return 1;
     }
 
-    int client_fd = accept(server_fd, NULL, NULL);
-    if (client_fd < 0) {
-        printf("err: client\n");
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) {
+        printf("err: attr init");
         close(server_fd);
         return 1;
     }
 
-    close(client_fd);
+    if (pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED)) {
+        printf("err: attr set detach");
+        pthread_attr_destroy(&attr);
+        close(server_fd);
+        return 1;
+    }
+
+    while (true) {
+        int client_fd = accept(server_fd, NULL, NULL);
+        if (client_fd < 0) {
+            printf("err: client\n");
+            break;
+        }
+
+        pthread_t thread;
+        if (pthread_create(&thread, &attr, serve_client, (void *)(intptr_t)client_fd)) {
+            printf("err: pthread_create");
+            close(client_fd);
+        }
+    }
+
+    pthread_attr_destroy(&attr);
     close(server_fd);
     return 0;
 }

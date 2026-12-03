@@ -30,12 +30,70 @@ struct cache_entry {
     char *data;
     size_t size;
     enum cache_state state;
-
     struct cache_entry *next;
+
+    pthread_mutex_t mutex;
+    pthread_cond_t updated;
 };
 
 static struct cache_entry *cache_head = NULL;
 static pthread_mutex_t cache_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static int send_all(int fd, const char *data, size_t size) {
+    while (size > 0) {
+        ssize_t n = send(fd, data, size, MSG_NOSIGNAL);
+        if (n <= 0)
+            return -1;
+        data += n;
+        size -= (size_t)n;
+    }
+    return 0;
+}
+
+static int send_cached_response(int client_fd, struct cache_entry *entry) {
+    size_t sent = 0;
+    char buf[REQUEST_BUFFER_SIZE];
+
+    while (true) {
+        pthread_mutex_lock(&entry->mutex);
+
+        while (sent == entry->size && entry->state == LOADING) {
+            pthread_cond_wait(&entry->updated, &entry->mutex);
+        }
+
+        if (entry->state == FAILED) {
+            pthread_mutex_unlock(&entry->mutex);
+
+            if (sent > 0)
+                return -1;
+
+            const char response[] =
+                "HTTP/1.0 502 Bad Gateway\r\n"
+                "Content-Length: 0\r\n"
+                "Connection: close\r\n"
+                "\r\n";
+
+            return send_all(client_fd, response, sizeof(response) - 1);
+        }
+
+        if (entry->state == READY && sent == entry->size) {
+            pthread_mutex_unlock(&entry->mutex);
+            return 0;
+        }
+
+        size_t count = entry->size - sent;
+        if (count > sizeof(buf))
+            count = sizeof(buf);
+
+        memcpy(buf, entry->data + sent, count);
+        pthread_mutex_unlock(&entry->mutex);
+
+        if (send_all(client_fd, buf, count) < 0)
+            return -1;
+
+        sent += count;
+    }
+}
 
 struct cache_entry *get_cache_entry(const char *ip, unsigned port, const char *path, bool *created) {
     *created = false;
@@ -72,34 +130,27 @@ struct cache_entry *get_cache_entry(const char *ip, unsigned port, const char *p
     return entry;
 }
 
-static int send_all(int fd, const char *data, size_t size)
-{
-    while (size > 0) {
-        ssize_t n = send(fd, data, size, MSG_NOSIGNAL);
-        if (n <= 0)
-            return -1;
-        data += n;
-        size -= (size_t)n;
-    }
-    return 0;
-}
-
 static void forward_request(int client, const char *request)
 {
     char ip[IP_BUFFER_SIZE];
     char path[PATH_BUFFER_SIZE];
     unsigned port;
 
-    if (sscanf(request, "GET http://%15[0-9.]:%5u%1023s",
-               ip, &port, path) != 3 ||
-        port == 0 || port > 65535 || path[0] != '/')
-        return;
+    if (sscanf(request, "GET http://%15[0-9.]:%5u%1023s", ip, &port, path) != 3 ||
+        port == 0 || port > 65535 || path[0] != '/') return;
 
     struct sockaddr_in addr = {0};
     addr.sin_family = AF_INET;
     addr.sin_port = htons((uint16_t)port);
-    if (inet_pton(AF_INET, ip, &addr.sin_addr) != 1)
+    if (inet_pton(AF_INET, ip, &addr.sin_addr) != 1) return;
+
+    bool created = false;
+    struct cache_entry *entry = get_cache_entry(ip, port, path, &created);
+
+    if (entry == NULL) {
+        printf("err: cache allocation\n");
         return;
+    }
 
     char buf[REQUEST_BUFFER_SIZE];
     int len = snprintf(buf, sizeof buf,

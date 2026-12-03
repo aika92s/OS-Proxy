@@ -50,6 +50,29 @@ static int send_all(int fd, const char *data, size_t size) {
     return 0;
 }
 
+static int connect_to_server(const struct cache_entry *entry) {
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)entry->port);
+
+    if (inet_pton(AF_INET, entry->ip, &addr.sin_addr) != 1)
+        return -1;
+
+    int server = socket(AF_INET, SOCK_STREAM, 0);
+    if (server < 0) {
+        printf("err: server socket\n");
+        return -1;
+    }
+
+    if (connect(server, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        printf("err: connect\n");
+        close(server);
+        return -1;
+    }
+
+    return server;
+}
+
 static int send_cached_response(int client_fd, struct cache_entry *entry) {
     size_t sent = 0;
     char buf[REQUEST_BUFFER_SIZE];
@@ -117,6 +140,21 @@ struct cache_entry *get_cache_entry(const char *ip, unsigned port, const char *p
         return NULL;
     }
 
+    if (pthread_mutex_init(&entry->mutex, NULL) != 0) {
+        printf("err: cache entry mutex init\n");
+        free(entry);
+        pthread_mutex_unlock(&cache_mutex);
+        return NULL;
+    }
+
+    if (pthread_cond_init(&entry->updated, NULL) != 0) {
+        printf("err: cache entry cond init\n");
+        pthread_mutex_destroy(&entry->mutex);
+        free(entry);
+        pthread_mutex_unlock(&cache_mutex);
+        return NULL;
+    }
+
     strcpy(entry->ip, ip);
     strcpy(entry->path, path);
     entry->port = port;
@@ -130,7 +168,115 @@ struct cache_entry *get_cache_entry(const char *ip, unsigned port, const char *p
     return entry;
 }
 
-static void forward_request(int client, const char *request)
+static void set_cache_state(struct cache_entry *entry, enum cache_state state) {
+    pthread_mutex_lock(&entry->mutex);
+    entry->state = state;
+    pthread_cond_broadcast(&entry->updated);
+    pthread_mutex_unlock(&entry->mutex);
+}
+
+static int download_start_failed(struct cache_entry *entry) {
+    printf("err: start download\n");
+    set_cache_state(entry, FAILED);
+    return -1;
+}
+
+static void *download_response(void *arg) {
+    struct cache_entry *entry = arg;
+
+    char request[REQUEST_BUFFER_SIZE];
+    int len = snprintf(request, sizeof(request),
+                       "GET %s HTTP/1.0\r\n"
+                       "Host: %s:%u\r\n"
+                       "Connection: close\r\n"
+                       "\r\n", entry->path, entry->ip, entry->port);
+
+    if (len < 0 || (size_t)len >= sizeof(request)) {
+        printf("err: download");
+        set_cache_state(entry, FAILED);
+        return NULL;
+    }
+
+    int server_fd = connect_to_server(entry);
+    if (server_fd < 0) {
+        set_cache_state(entry, FAILED);
+        return NULL;
+    }
+
+    if (send_all(server_fd, request, (size_t)len) < 0) {
+        set_cache_state(entry, FAILED);
+        close(server_fd);
+        return NULL;
+    }
+
+    ssize_t received;
+    bool got_data = false;
+
+    char buf[REQUEST_BUFFER_SIZE];
+    while (true) {
+        received = recv(server_fd, buf, sizeof(buf), 0);
+        if (received < 0 && errno == EINTR) {
+            continue;
+        }
+
+        if (received <= 0) {
+            break;
+        }
+
+        size_t count = (size_t)received;
+        pthread_mutex_lock(&entry->mutex);
+
+        if (count > SIZE_MAX - entry->size) {
+            pthread_mutex_unlock(&entry->mutex);
+            break;
+        }
+
+        char *data = realloc(entry->data, entry->size + count);
+        if (data == NULL) {
+            pthread_mutex_unlock(&entry->mutex);
+            break;
+        }
+
+        memcpy(data + entry->size, buf, count);
+        entry->data = data;
+        entry->size += count;
+        got_data = true;
+
+        pthread_cond_broadcast(&entry->updated);
+        pthread_mutex_unlock(&entry->mutex);
+    }
+
+    enum cache_state result = FAILED;
+    if (received == 0 && got_data) {
+        result = READY;
+    }
+    close(server_fd);
+    set_cache_state(entry, result);
+    return NULL;
+}
+
+static int start_download(struct cache_entry* entry) {
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0)
+        return download_start_failed(entry);
+
+    if (pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED) != 0) {
+        pthread_attr_destroy(&attr);
+        return download_start_failed(entry);
+    }
+
+    pthread_t thread;
+    if (pthread_create(&thread, &attr, download_response, entry) != 0) {
+        pthread_attr_destroy(&attr);
+        return download_start_failed(entry);
+    }
+
+    pthread_attr_destroy(&attr);
+    return 0;
+
+}
+
+static void forward_request(int client_fd, const char *request)
 {
     char ip[IP_BUFFER_SIZE];
     char path[PATH_BUFFER_SIZE];
@@ -152,36 +298,11 @@ static void forward_request(int client, const char *request)
         return;
     }
 
-    char buf[REQUEST_BUFFER_SIZE];
-    int len = snprintf(buf, sizeof buf,
-                       "GET %s HTTP/1.0\r\n"
-                       "Host: %s:%u\r\n"
-                       "Connection: close\r\n\r\n",
-                       path, ip, port);
-    if (len < 0 || (size_t)len >= sizeof buf) return;
-
-    int server = socket(AF_INET, SOCK_STREAM, 0);
-    if (server < 0) {
-        printf("err: server socket\n");
-        return;
+    if (created) {
+        start_download(entry);  //запускает отдельный поток через pthread_create
     }
 
-    if (connect(server, (struct sockaddr *)&addr, sizeof addr) < 0) {
-        printf("err: connect\n");
-        close(server);
-        return;
-    }
-
-    if (send_all(server, buf, (size_t)len) == 0) {
-        while (true) {
-            ssize_t n = recv(server, buf, sizeof buf, 0);
-
-            if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) break;
-            if (send_all(client, buf, (size_t)n) < 0) break;
-        }
-    }
-    close(server);
+    send_cached_response(client_fd, entry);
 }
 
 static void *serve_client(void *arg)

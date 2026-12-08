@@ -2,9 +2,7 @@
 
 #include <ctype.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <netdb.h>
-#include <poll.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdbool.h>
@@ -20,7 +18,7 @@
 #define HTTP_PORT 80
 #define PORT HTTP_PORT
 #define IO_TIMEOUT_SECONDS 15
-#define CONNECT_TIMEOUT_MS 5000
+#define CONNECT_TIMEOUT_SECONDS 5
 #define BACKLOG 10
 #define REQUEST_BUFFER_SIZE 4096
 #define HOST_BUFFER_SIZE 256
@@ -113,8 +111,15 @@ static int send_all(int fd, const char *data, size_t size) {
 
 static bool set_socket_timeouts(int fd) {
     const struct timeval timeout = {.tv_sec = IO_TIMEOUT_SECONDS};
-    return setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0 &&
-           setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) == 0;
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0) {
+        printf("err: SO_RCVTIMEO\n");
+        return false;
+    }
+    if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) < 0) {
+        printf("err: SO_SNDTIMEO\n");
+        return false;
+    }
+    return true;
 }
 
 static int send_http_error(int fd, const char *status) {
@@ -265,27 +270,13 @@ static int download_start_failed(struct cache_entry *entry) {
     return -1;
 }
 
-
 static bool connect_with_timeout(int fd, const struct addrinfo *addr) {
-    int flags = fcntl(fd, F_GETFL);
-    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0)
+    const struct timeval timeout = {.tv_sec = CONNECT_TIMEOUT_SECONDS};
+    if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) < 0) {
+        printf("err: SO_SNDTIMEO\n");
         return false;
-
-    if (connect(fd, addr->ai_addr, addr->ai_addrlen) < 0) {
-        if (errno != EINPROGRESS && errno != EINTR)
-            return false;
-
-        struct pollfd pending = {.fd = fd, .events = POLLOUT};
-        if (poll(&pending, 1, CONNECT_TIMEOUT_MS) <= 0)
-            return false;
-
-        int error;
-        socklen_t len = sizeof(error);
-        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) < 0 || error != 0)
-            return false;
     }
-
-    return fcntl(fd, F_SETFL, flags) == 0;
+    return connect(fd, addr->ai_addr, addr->ai_addrlen) == 0;
 }
 
 static int connect_to_server(const struct cache_entry *entry) {

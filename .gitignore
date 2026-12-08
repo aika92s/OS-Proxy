@@ -29,6 +29,7 @@
 *.dylib
 
 # Executables
+/proxy
 *.exe
 *.out
 *.app

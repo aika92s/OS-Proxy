@@ -29,6 +29,7 @@
 *.dylib
 
 # Executables
+/proxy
 *.exe
 *.out
 *.app
@@ -53,3 +54,6 @@ dkms.conf
 
 # debug information files
 *.dwo
+
+/tests/proxy_tests
+/tests/proxy_checked
